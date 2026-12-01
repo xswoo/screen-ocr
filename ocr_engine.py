@@ -68,8 +68,8 @@ def _prepare(img: Image.Image) -> np.ndarray:
     return arr
 
 
-def _to_text(boxes, txts) -> str:
-    """Group boxes into lines (top-to-bottom), words left-to-right."""
+def _to_lines(boxes, txts) -> list[tuple[float, str]]:
+    """Group boxes into lines (top-to-bottom), words left-to-right -> [(y_center, text)]."""
     items = []
     for box, t in zip(boxes, txts):
         t = (t or "").strip()
@@ -91,7 +91,12 @@ def _to_text(boxes, txts) -> str:
                 last.append(it)
                 continue
         lines.append([it])
-    return "\n".join(" ".join(x[3] for x in sorted(l, key=lambda x: x[0])) for l in lines)
+    return [(float(sum((x[1] + x[2]) / 2 for x in l) / len(l)),
+             " ".join(x[3] for x in sorted(l, key=lambda x: x[0]))) for l in lines]
+
+
+def _to_text(boxes, txts) -> str:
+    return chr(10).join(t for _, t in _to_lines(boxes, txts))
 
 
 def _rect(b) -> list[float]:
@@ -240,20 +245,66 @@ def warm_up():
     with _lock:
         for _ in range(2):  # 2 passes: CUDA kernels for realistic shapes get compiled/cached
             if ENGINE == "surya" and _get_surya():
-                _surya_recognize(_warm_image())
-            else:
-                _recognize(_warm_image())
+                _surya_lines(_warm_image())
+            _rapid_lines(_warm_image())
 
 
 def engine_name() -> str:
-    return "Surya" if ENGINE == "surya" and _surya is not None else "RapidOCR"
+    return "Surya+RapidOCR" if ENGINE == "surya" and _surya is not None else "RapidOCR"
 
 
 def recognize(img: Image.Image) -> str:
     with _lock:
         if ENGINE == "surya" and _get_surya():
-            return _surya_recognize(img)
-        return _recognize(img)
+            lines = _surya_lines(img)
+            try:
+                lines = _merge_second_opinion(lines, _rapid_lines(img))
+            except Exception:
+                import logging
+                logging.exception("RapidOCR second opinion failed")
+            text = chr(10).join(t for _, t in lines)
+        else:
+            text = chr(10).join(t for _, t in _rapid_lines(img))
+        return split_glued_words(text)
+
+
+# --- choosing between engines per line ----------------------------------------------------------
+_JUNK_BETWEEN = "@()[]{}|\\/<>~^_"
+
+
+def junk_score(t: str) -> int:
+    """How 'broken' a recognized line looks: symbols wedged inside words, letters from scripts we
+    never expect (Devanagari, Icelandic ð...), triple letters."""
+    import re
+    score = 2 * len(re.findall(r"(?<=[^\W\d_])[" + re.escape(_JUNK_BETWEEN) + r"](?=[^\W\d_])", t))
+    score += sum(3 for ch in t if ch.isalpha() and not (ch.isascii() or "Ѐ" <= ch <= "ӿ"))
+    score += len(re.findall(r"([^\W\d_])\1\1", t))
+    score += t.count("(") != t.count(")")
+    return score
+
+
+def _merge_second_opinion(primary, second):
+    """Keep Surya's line unless RapidOCR read the same line visibly cleaner."""
+    out = []
+    for y, t in primary:
+        best = min(second, key=lambda l: abs(l[0] - y), default=None)
+        if best is not None and abs(best[0] - y) < 0.5 / max(1, len(primary)):
+            if junk_score(best[1]) < junk_score(t):
+                t = best[1]
+        out.append((y, t))
+    return out
+
+
+def split_glued_words(text: str) -> str:
+    """Display fonts (thick outlines, italics) make OCR drop spaces: 'PostOfficeClerkSteals'.
+    Only when the text clearly shows that pattern (a word of 3+ capitalised parts), split
+    lower->Upper joins back into words. Normal camelCase like 'YouTube' alone is left alone."""
+    import re
+    up, lo = "A-ZА-ЯЁІЇЄҐ", "a-zа-яёіїєґ'"
+    if not re.search(rf"(?:[{up}][{lo}]+){{3,}}", text):
+        return text
+    return re.sub(rf"\b(?:[{up}][{lo}]+){{2,}}\b",
+                  lambda m: re.sub(rf"(?<=[{lo}])(?=[{up}])", " ", m.group(0)), text)
 
 
 def _clean_surya(t: str) -> str:
@@ -265,7 +316,7 @@ def _clean_surya(t: str) -> str:
     return t
 
 
-def _surya_recognize(img: Image.Image) -> str:
+def _surya_lines(img: Image.Image) -> list[tuple[float, str]]:
     rec, det = _surya
     img = img.convert("RGB")
     w, h = img.size
@@ -279,15 +330,15 @@ def _surya_recognize(img: Image.Image) -> str:
         if t and any(ch.isalnum() for ch in t):  # skip stray punctuation-only lines
             boxes.append(ln.polygon)
             txts.append(t)
-    return _to_text(boxes, txts)
+    return [(y / img.height, t) for y, t in _to_lines(boxes, txts)]
 
 
-def _recognize(img: Image.Image) -> str:
+def _rapid_lines(img: Image.Image) -> list[tuple[float, str]]:
     eng = get_engine()
     arr = _prepare(img)
     res = eng(arr, use_det=True, use_cls=False, use_rec=True)  # det + rec per fragment; low-confidence junk is filtered here
     if res is None or res.boxes is None or res.txts is None:
-        return ""
+        return []
     items = [{"r": _rect(b), "t": t.strip(), "s": float(s)}
              for b, t, s in zip(res.boxes, res.txts, res.scores) if t and t.strip()]
 
@@ -312,7 +363,8 @@ def _recognize(img: Image.Image) -> str:
                 text = line_text
         boxes.append([[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]])
         txts.append(text)
-    return fix_mixed_scripts(_to_text(boxes, txts))
+    pad, inner_h = 24, max(1, arr.shape[0] - 48)  # undo _prepare's padding/upscaling
+    return [((y - pad) / inner_h, fix_mixed_scripts(t)) for y, t in _to_lines(boxes, txts)]
 
 
 # --- Fix words where the recognizer mixed Latin and Cyrillic look-alike letters ---------------
