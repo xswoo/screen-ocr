@@ -1,0 +1,14 @@
+# PyTorch with CUDA 12.8 (RTX 50xx needs cu128):
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+# then:
+#   pip install -r requirements.txt
+surya-ocr==0.17.1        # >=0.18 needs Docker/vLLM - keep 0.17.x
+transformers==4.57.6     # surya 0.17 is not compatible with transformers 5
+rapidocr==3.10.0
+onnxruntime-directml==1.24.4
+numpy==2.5.4
+pillow==10.4.0
+mss==10.2.0
+pywin32==312
+pystray==0.19.5
+requests==2.34.2

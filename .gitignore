@@ -1,0 +1,16 @@
+# Python environment and caches
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+
+# Generated launchers (copies of the Python runtime) - rebuild with tools/build_exe.py
+bin/
+
+# Local settings and logs
+config.json
+config.json.tmp
+*.log
+
+# Scratch
+tests/toast_*.png
